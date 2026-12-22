@@ -1,13 +1,3 @@
-"""Muse Motion Refine core. [2026-11-03]
-
-Fast motion smears in H3 because one video latent token covers four frames. The fix
-re-renders a fast stretch as a slowed copy of itself (each fast frame repeated, so
-the model gets more frames for the same movement), then keeps one copy of each
-source frame so the clip is back at normal speed.
-
-Everything here is pure torch / numpy maths on decoded frames and audio; no model.
-Our own implementation, written from the published description of the method.
-"""
 import math
 
 import numpy as np
@@ -16,11 +6,6 @@ import torch.nn.functional as F
 
 FPS = 24
 
-# [2026-11-03] Sensitivity -> (quantile of the clip's own motion treated as "fast",
-# absolute floor, burst ratio). A frame is fast only above all three: the clip's own
-# quantile, the floor (a calm clip is never stretched), and `ratio` x the clip's
-# median motion (steady fast motion such as an orbit is not a burst and does not
-# smear the same way; measured: an orbit render's peak was only 1.5x its median).
 SENSITIVITY = {
     "low": (0.90, 0.045, 2.5),
     "medium": (0.82, 0.032, 2.0),
@@ -29,7 +14,6 @@ SENSITIVITY = {
 
 
 def grid_length(n):
-    """Next H3 frame count (17k + 5) at or above n."""
     n = max(5, int(n))
     while n % 17 != 5:
         n += 1
@@ -37,7 +21,6 @@ def grid_length(n):
 
 
 def _small_grey(images, size):
-    """[N,H,W,C] 0..1 -> [N,h,w] luminance with short side `size`."""
     x = images[..., :3].float()
     grey = (x[..., 0] * 0.299 + x[..., 1] * 0.587 + x[..., 2] * 0.114).unsqueeze(1)
     h, w = grey.shape[-2:]
@@ -48,12 +31,6 @@ def _small_grey(images, size):
 
 
 def motion_profile(images, size=96, max_shift=6):
-    """Per-frame motion after removing whole-frame camera shifts.
-
-    speed[t] is the mean absolute change from frame t-1 to frame t, measured after
-    sliding frame t-1 by the small whole-pixel offset that matches frame t best, so a
-    pan or tilt does not count as subject motion. speed[0] = 0.
-    """
     n = int(images.shape[0])
     if n < 2:
         return torch.zeros(n)
@@ -64,7 +41,6 @@ def motion_profile(images, size=96, max_shift=6):
     best = None
     for dy in range(-s, s + 1, 2):
         for dx in range(-s, s + 1, 2):
-            # Overlap of cur and prev shifted by (dy, dx).
             ys, ye = max(0, dy), cur.shape[-2] + min(0, dy)
             xs, xe = max(0, dx), cur.shape[-1] + min(0, dx)
             a = cur[:, ys:ye, xs:xe]
@@ -84,13 +60,6 @@ def _rolling_mean(x, k):
 
 def plan_holds(speed, sensitivity="medium", max_hold=4, bridge=6,
                protect_start=0, protect_end=0):
-    """Integer hold (repeat count, 1..max_hold) per frame, plus a short report dict.
-
-    Frames whose 4-frame motion (one latent token's worth) is above both the clip's
-    own threshold and an absolute floor get a hold of 2..max_hold scaled by how fast
-    they are. Short calm gaps inside one burst are bridged, holds change by at most 1
-    between neighbours (no sudden speed steps), and protected frames stay at 1.
-    """
     q, floor, ratio = SENSITIVITY.get(str(sensitivity).lower(), SENSITIVITY["medium"])
     n = int(speed.numel())
     holds = torch.ones(n, dtype=torch.long)
@@ -116,19 +85,16 @@ def plan_holds(speed, sensitivity="medium", max_hold=4, bridge=6,
     max_hold = max(2, int(max_hold))
     raw = torch.where(hot, 2 + torch.round(level * (max_hold - 2)).long(), torch.ones_like(holds))
 
-    # Bridge: a calm dip of up to `bridge` frames between two fast frames stays slowed.
     idx = torch.nonzero(raw > 1).view(-1).tolist()
     for a, b in zip(idx, idx[1:]):
         if 1 < b - a <= bridge + 1:
             raw[a + 1:b] = torch.maximum(raw[a + 1:b], torch.full_like(raw[a + 1:b], 2))
 
-    # Ramp up: widen shoulders so the hold never jumps by more than 1.
     h = raw.clone()
     for t in range(1, n):
         h[t] = max(int(h[t]), int(h[t - 1]) - 1)
     for t in range(n - 2, -1, -1):
         h[t] = max(int(h[t]), int(h[t + 1]) - 1)
-    # Protected frames stay real-time; ramp down into them instead of stepping.
     h[~usable] = 1
     for t in range(1, n):
         h[t] = min(int(h[t]), int(h[t - 1]) + 1)
@@ -139,10 +105,6 @@ def plan_holds(speed, sensitivity="medium", max_hold=4, bridge=6,
 
 
 def windows_from_holds(holds, handle=8, gap=36, protect_start=0, protect_end=0, min_len=49):
-    """Frame ranges [start, end) to regenerate: each burst of held frames plus
-    `handle` real-time frames either side (used for the cross-fade). Bursts closer
-    than `gap` frames share a window. Short windows grow to `min_len` frames (about
-    2 s) where room allows: very short H3 clips render worse than short ones."""
     n = int(holds.numel())
     idx = torch.nonzero(holds > 1).view(-1).tolist()
     if not idx:
@@ -163,7 +125,6 @@ def windows_from_holds(holds, handle=8, gap=36, protect_start=0, protect_end=0, 
         b = min(hi, b + (min_len - (b - a)) if b - a < min_len else b)
         if b - a >= 8:
             out.append((a, b))
-    # Growing can make neighbours overlap: merge them.
     merged = []
     for a, b in out:
         if merged and a <= merged[-1][1]:
@@ -174,23 +135,18 @@ def windows_from_holds(holds, handle=8, gap=36, protect_start=0, protect_end=0, 
 
 
 def fit_window(holds, start, end, max_frames):
-    """Lower the window's holds until its stretched length fits `max_frames` (H3's
-    trained range). Returns the holds to use for this window (a copy) or None."""
     h = holds[start:end].clone()
     while grid_length(int(h.sum())) > max_frames:
         top = int(h.max())
         if top <= 1:
             return None
         if top == 2:
-            # Still too long at the smallest slow-down: keep only the centre of the burst.
             return None
         h = torch.where(h == top, h - 1, h)
     return h
 
 
 def stretch_frames(frames, holds):
-    """Repeat each frame by its hold. Returns stretched frames and each source frame's
-    position in the stretched sequence (its first copy)."""
     holds = holds.to(frames.device)
     stretched = torch.repeat_interleave(frames, holds, dim=0)
     starts = torch.cumsum(holds, 0) - holds
@@ -207,13 +163,9 @@ def pad_to_grid(frames):
 
 
 def stretch_audio(waveform, sample_rate, holds, start_frame, padded_frames):
-    """Slow the audio under a window by the same holds, so speech and mouth movement
-    stay matched on the stretched clock. waveform [B,C,L]; returns [B,C,L'] covering
-    `padded_frames` frames. Uses a smooth time map (each held frame spreads its own
-    1/24 s of sound over its copies), not sample repetition."""
     holds_np = holds.cpu().numpy().astype(np.float64)
-    starts = np.concatenate([[0.0], np.cumsum(holds_np)])          # stretched frame of each source frame start
-    sources = np.arange(len(holds_np) + 1, dtype=np.float64)        # source frame index
+    starts = np.concatenate([[0.0], np.cumsum(holds_np)])
+    sources = np.arange(len(holds_np) + 1, dtype=np.float64)
     out_len = int(round(padded_frames / FPS * sample_rate))
     out_frames = np.arange(out_len, dtype=np.float64) / sample_rate * FPS
     src_frames = np.interp(out_frames, starts, sources) + float(start_frame)
@@ -226,18 +178,15 @@ def stretch_audio(waveform, sample_rate, holds, start_frame, padded_frames):
     a = w[..., torch.from_numpy(i0).to(w.device)]
     b = w[..., torch.from_numpy(i1).to(w.device)]
     out = a + (b - a) * frac
-    # Past the window's real audio (grid padding) fade to silence.
     beyond = torch.from_numpy(src_pos >= L).to(w.device)
     return out.masked_fill(beyond, 0.0)
 
 
 def recover(stretched, starts):
-    """One frame per source frame: its first copy on the stretched clock."""
     return stretched[starts.to(stretched.device)]
 
 
 def match_colour(new, ref):
-    """Match per-channel mean and spread of `new` to `ref` (both [N,H,W,C])."""
     dims = (0, 1, 2)
     nm, ns = new.mean(dims, keepdim=True), new.std(dims, keepdim=True)
     rm, rs = ref.mean(dims, keepdim=True), ref.std(dims, keepdim=True)
@@ -245,7 +194,6 @@ def match_colour(new, ref):
 
 
 def splice(original, window_frames, start, fade):
-    """Put the refined window back, cross-fading `fade` frames at each end."""
     out = original.clone()
     n = int(window_frames.shape[0])
     w = torch.ones(n, device=out.device)
@@ -261,7 +209,6 @@ def splice(original, window_frames, start, fade):
 
 
 def heat_strip(speed, holds, width=None, height=48):
-    """Small picture of the plan: grey bars = motion, orange = stretched frames."""
     n = int(speed.numel())
     width = width or max(n, 64)
     img = torch.zeros(height, n, 3)

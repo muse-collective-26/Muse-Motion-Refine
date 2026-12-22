@@ -1,10 +1,3 @@
-"""Muse Motion Refine: the regeneration pass. [2026-11-03]
-
-For each fast stretch of a finished clip: slow it down (repeat fast frames), encode it
-with its slowed audio as a joint H3 latent, re-denoise only the last part of the
-schedule (`inject`), decode, keep one frame per source frame, and cross-fade it back
-in. Audio of the clip itself is never changed. Frame count never changes.
-"""
 import logging
 
 import torch
@@ -31,9 +24,6 @@ def _outputs(out):
 
 
 def _window_conditioning(positive):
-    """Same prompt and references, without anything tied to the original clip's
-    frame positions (first/last-frame keyframes, frame count): the window is a new,
-    longer clip whose content already comes from the init."""
     return [[c, {k: v for k, v in meta.items() if k not in STRIP_KEYS}] for c, meta in positive]
 
 
@@ -45,8 +35,6 @@ def plan(images, sensitivity="medium", max_hold=4, protect_start=0, protect_end=
 
 
 def _fit(p, a, b, max_frames):
-    """Holds for window [a, b) within max_frames stretched frames, shrinking the
-    window around its fastest frame if even a 2x slow-down is too long."""
     h = mc.fit_window(p["holds"], a, b, max_frames)
     if h is not None:
         return a, b, h
@@ -64,9 +52,6 @@ def refine_clip(images, model, positive, vae, sampler, seed, steps, scheduler,
                 audio=None, audio_vae=None, inject=0.5, sensitivity="medium",
                 max_hold=4, protect_start=0, protect_end=0, max_frames=362,
                 colour_match=True, fade=8, execute=None, motion_plan=None, audio_offset=0):
-    """Returns (images, report_text, plan). `images` [N,H,W,C] 0..1 (same N back).
-    `audio_offset`: frames of audio before images[0] (audio that also covers a
-    trimmed head)."""
     from nodes import NODE_CLASS_MAPPINGS as N
     run = execute or _default_execute
     p = motion_plan or plan(images, sensitivity, max_hold, protect_start, protect_end)
@@ -100,16 +85,14 @@ def refine_clip(images, model, positive, vae, sampler, seed, steps, scheduler,
             sr = int(audio["sample_rate"])
             wav = mc.stretch_audio(audio["waveform"], sr, h, a + int(audio_offset), frames)
             z = _outputs(run(N["VAEEncodeAudio"], audio={"waveform": wav, "sample_rate": sr}, vae=audio_vae))[0]["samples"]
-            # [2026-11-03] Exact H3 audio-row length for this frame count (encoders can be off by one).
             z = z[..., :t40] if z.shape[-1] >= t40 else torch.cat(
                 [z, torch.zeros(*z.shape[:-1], t40 - z.shape[-1], dtype=z.dtype, device=z.device)], -1)
             audio_lat = {"samples": z}
         else:
-            # [2026-11-03] No audio: empty audio rows (H3 latents are always joint A/V).
             audio_lat = {"samples": torch.zeros([1, 32, 2, t40])}
         latent = _outputs(run(N["LTXVConcatAVLatent"], video_latent=video, audio_latent=audio_lat))[0]
         noise = _outputs(run(N["RandomNoise"], noise_seed=int(seed) + 1009 * (wi + 1)))[0]
-        from . import muse_sage_guard   # [2026-11-30] SageAttention 32-bit guard (see muse_sage_guard)
+        from . import muse_sage_guard
         muse_sage_guard.guard_guider(guider)
         sampled = _outputs(run(N["SamplerCustomAdvanced"], noise=noise, guider=guider, sampler=sampler,
                                 sigmas=tail, latent_image=latent))[0]

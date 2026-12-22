@@ -1,4 +1,3 @@
-"""Muse Motion Refine nodes. [2026-11-03]"""
 import comfy.samplers
 import torch
 
@@ -17,7 +16,6 @@ def _report(p):
 
 
 class MuseMotionMap:
-    """Find the fast bursts in a clip and plan how much to slow each frame."""
     @classmethod
     def INPUT_TYPES(cls):
         return {"required": {
@@ -39,7 +37,6 @@ class MuseMotionMap:
 
 
 class MuseTimeStretch:
-    """Repeat each frame by its planned hold (the slowed copy), padded to H3's frame grid."""
     @classmethod
     def INPUT_TYPES(cls):
         return {"required": {"images": ("IMAGE",), "motion_plan": ("MUSE_MOTION_PLAN",)},
@@ -64,7 +61,6 @@ class MuseTimeStretch:
 
 
 class MuseMotionRecover:
-    """Back to normal speed: keep one frame per source frame from a stretched clip."""
     @classmethod
     def INPUT_TYPES(cls):
         return {"required": {"images": ("IMAGE",), "motion_plan": ("MUSE_MOTION_PLAN",)}}
@@ -81,8 +77,6 @@ class MuseMotionRecover:
 
 
 class MuseMotionRefine:
-    """All in one: find fast bursts, re-render each as a slowed copy, put it back at
-    normal speed. Audio and frame count are unchanged."""
     @classmethod
     def INPUT_TYPES(cls):
         return {
